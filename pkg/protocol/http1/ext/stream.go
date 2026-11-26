@@ -195,14 +195,22 @@ func (rs *bodyStream) Read(p []byte) (int, error) {
 
 	// read from the wire
 	m := len(p) - n
-	remain := rs.contentLength - rs.offset
-
-	if m > remain {
-		m = remain
+	if rs.contentLength >= 0 {
+		remain := rs.contentLength - rs.offset
+		if m > remain {
+			m = remain
+		}
+	}
+	if m <= 0 {
+		return n, nil
 	}
 
 	if conn, ok := rs.reader.(io.Reader); ok {
-		m, err = conn.Read(p[n:])
+		// Never read more than the remaining body length. Otherwise the read
+		// pointer of the connection would move into the next request and
+		// rs.offset would no longer describe the body position that skipRest
+		// relies on. The Peek branch below honors the same bound via m.
+		m, err = conn.Read(p[n : n+m])
 	} else {
 		var tmp []byte
 		tmp, err = rs.reader.Peek(m)
@@ -229,7 +237,7 @@ func (rs *bodyStream) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (rs *bodyStream) skipRest() error {
+func (rs *bodyStream) skipRest(maxDrainSize int) error {
 	// The body length doesn't exceed the maxContentLengthInStream or
 	// the bodyStream has been skip rest
 	if rs.prefetchedBytes == nil {
@@ -238,59 +246,18 @@ func (rs *bodyStream) skipRest() error {
 
 	// the request is chunked encoding
 	if rs.contentLength == -1 {
-		if rs.chunkEOF {
-			return nil
-		}
-
-		strCRLFLen := len(bytestr.StrCRLF)
-		for {
-			chunkSize, err := utils.ParseChunkSize(rs.reader)
-			if err != nil {
-				return err
-			}
-
-			if chunkSize == 0 {
-				rs.chunkEOF = true
-				return SkipTrailer(rs.reader)
-			}
-
-			err = rs.reader.Skip(chunkSize)
-			if err != nil {
-				return err
-			}
-
-			crlf, err := rs.reader.Peek(strCRLFLen)
-			if err != nil {
-				return err
-			}
-
-			if !bytes.Equal(crlf, bytestr.StrCRLF) {
-				return errBrokenChunk
-			}
-
-			err = rs.reader.Skip(strCRLFLen)
-			if err != nil {
-				return err
-			}
-			// After Skip, the buffer needs to be released to prevent OOM if there are too much data on conn.
-			err = rs.reader.Release()
-			if err != nil {
-				return err
-			}
-
-		}
+		return rs.skipRestChunked(maxDrainSize)
 	}
-	// max value of pSize is 8193, it's safe.
-	pSize := int(rs.prefetchedBytes.Size())
-	if rs.contentLength <= pSize || rs.offset == rs.contentLength {
+
+	needSkipLen, known := rs.drainSize()
+	if !known || needSkipLen <= 0 {
 		return nil
 	}
-
-	needSkipLen := 0
-	if rs.offset > pSize {
-		needSkipLen = rs.contentLength - rs.offset
-	} else {
-		needSkipLen = rs.contentLength - pSize
+	// The length which still has to be discarded from the connection is known
+	// in advance. If it already exceeds the limit there is no point in reading
+	// anything from the connection.
+	if maxDrainSize > 0 && needSkipLen > maxDrainSize {
+		return newBodyStreamDrainError(0, maxDrainSize)
 	}
 
 	// must skip size
@@ -316,19 +283,149 @@ func (rs *bodyStream) skipRest() error {
 			return err
 		}
 		needSkipLen -= skip
-		if needSkipLen == 0 {
+		if needSkipLen <= 0 {
 			return nil
 		}
 	}
 }
 
+// skipRestChunked discards all remaining chunks. Only the chunk data bytes
+// count towards maxDrainSize; chunk size lines, CRLFs and the trailer are
+// protocol framing and are not part of the request body.
+func (rs *bodyStream) skipRestChunked(maxDrainSize int) error {
+	if rs.chunkEOF {
+		return nil
+	}
+
+	strCRLFLen := len(bytestr.StrCRLF)
+	discarded := 0
+
+	skipData := func(n int) error {
+		if n <= 0 {
+			return nil
+		}
+		// Check before skipping so that a chunk which does not fit into the
+		// remaining budget is not touched at all.
+		if maxDrainSize > 0 && discarded+n > maxDrainSize {
+			return newBodyStreamDrainError(discarded, maxDrainSize)
+		}
+		if err := rs.reader.Skip(n); err != nil {
+			return err
+		}
+		discarded += n
+		// After Skip, the buffer needs to be released to prevent OOM if there are too much data on conn.
+		return rs.reader.Release()
+	}
+
+	// The handler may have stopped in the middle of a chunk.
+	if rs.chunkLeft > 0 {
+		if err := skipData(rs.chunkLeft); err != nil {
+			return err
+		}
+		rs.chunkLeft = 0
+		if err := utils.SkipCRLF(rs.reader); err != nil {
+			return err
+		}
+	}
+
+	for {
+		chunkSize, err := utils.ParseChunkSize(rs.reader)
+		if err != nil {
+			return err
+		}
+
+		if chunkSize == 0 {
+			rs.chunkEOF = true
+			return SkipTrailer(rs.reader)
+		}
+
+		if err = skipData(chunkSize); err != nil {
+			return err
+		}
+
+		crlf, err := rs.reader.Peek(strCRLFLen)
+		if err != nil {
+			return err
+		}
+
+		if !bytes.Equal(crlf, bytestr.StrCRLF) {
+			return errBrokenChunk
+		}
+
+		err = rs.reader.Skip(strCRLFLen)
+		if err != nil {
+			return err
+		}
+		// After Skip, the buffer needs to be released to prevent OOM if there are too much data on conn.
+		err = rs.reader.Release()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// drainSize returns the number of body bytes skipRest still has to discard
+// from the underlying connection, and whether that size is known in advance.
+//
+// rs.offset counts the body bytes consumed by Read, from the prefetched buffer
+// as well as from the connection. The prefetched bytes never have to be
+// discarded from the connection, so the number of bytes still on the
+// connection is contentLength minus the larger of offset and the prefetch
+// size, clamped at zero. For chunked bodies (contentLength == -1) the
+// remaining size is not known until the chunks are parsed.
+func (rs *bodyStream) drainSize() (int, bool) {
+	if rs.contentLength < 0 {
+		return 0, false
+	}
+	pSize := 0
+	if rs.prefetchedBytes != nil {
+		pSize = int(rs.prefetchedBytes.Size())
+	}
+	consumed := rs.offset
+	if consumed < pSize {
+		consumed = pSize
+	}
+	if consumed >= rs.contentLength {
+		return 0, true
+	}
+	return rs.contentLength - consumed, true
+}
+
+// BodyStreamDrainSize reports how many body bytes ReleaseBodyStream would
+// still have to discard from the underlying connection, and whether that
+// number is known in advance. It is known for fixed-length bodies only.
+//
+// It is meant for servers which want to decide, before writing the response
+// headers, whether the connection can be reused.
+func BodyStreamDrainSize(requestReader io.Reader) (n int, known bool) {
+	if rs, ok := requestReader.(*bodyStream); ok {
+		return rs.drainSize()
+	}
+	return 0, false
+}
+
+func newBodyStreamDrainError(discarded, maxDrainSize int) error {
+	return errs.NewPublicf("request body drain exceeds the limit: discarded=%d bytes, limit=%d bytes: %w",
+		discarded, maxDrainSize, errs.ErrBodyStreamDrainExceeded)
+}
+
 // ReleaseBodyStream releases the body stream.
 // Error of skipRest may be returned if there is one.
 //
+// The optional maxDrainSize limits how many body bytes skipRest may discard
+// from the connection; a value <= 0 means no limit. If the limit is exceeded
+// an error wrapping errs.ErrBodyStreamDrainExceeded is returned, the stream is
+// still reset and put back to the pool, and the caller must close the
+// connection since the read position is no longer at a request boundary.
+//
 // NOTE: Be careful to use this method unless you know what it's for.
-func ReleaseBodyStream(requestReader io.Reader) (err error) {
+func ReleaseBodyStream(requestReader io.Reader, maxDrainSize ...int) (err error) {
 	if rs, ok := requestReader.(*bodyStream); ok {
-		err = rs.skipRest()
+		limit := 0
+		if len(maxDrainSize) > 0 {
+			limit = maxDrainSize[0]
+		}
+		err = rs.skipRest(limit)
 		rs.reset()
 		bodyStreamPool.Put(rs)
 	}

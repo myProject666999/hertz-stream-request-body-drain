@@ -572,3 +572,84 @@ func TestDefaultErrorHandlerHeaderTooLarge(t *testing.T) {
 	defaultErrorHandler(ctx, errs.ErrHeaderTooLarge)
 	assert.DeepEqual(t, ctx.Response.StatusCode(), consts.StatusRequestHeaderFieldsTooLarge)
 }
+
+func newStreamServer(handler app.HandlerFunc, drainSize int) *Server {
+	server := NewServer()
+	reqCtx := &app.RequestContext{}
+	server.Core = &mockCore{
+		ctxPool: &sync.Pool{New: func() interface{} {
+			return reqCtx
+		}},
+		isRunning: true,
+		mockHandler: func(c context.Context, ctx *app.RequestContext) {
+			if handler != nil {
+				handler(c, ctx)
+			}
+		},
+	}
+	server.StreamRequestBody = true
+	server.MaxRequestBodyDrainSize = drainSize
+	return server
+}
+
+func TestServerStreamBodyDrainWithinLimit(t *testing.T) {
+	body := mock.CreateFixedBody(10000)
+	served := 0
+	handler := func(c context.Context, ctx *app.RequestContext) {
+		served++
+		// Read a bit and return early; the rest is drained from the conn.
+		buf := make([]byte, 4)
+		n, _ := ctx.RequestBodyStream().Read(buf)
+		ctx.Write(buf[:n])
+	}
+	server := newStreamServer(handler, 2000)
+	// Serve returns after the first request once IdleTimeout is 0.
+	nextReq := "GET /next HTTP/1.1\r\nHost: a\r\n\r\n"
+	conn := mock.NewConn("POST /foo HTTP/1.1\r\nHost: a\r\nContent-Length: 10000\r\n\r\n" +
+		string(body) + nextReq)
+
+	assert.Nil(t, server.Serve(context.TODO(), conn))
+	assert.DeepEqual(t, 1, served)
+	// Draining within the limit lands exactly on the next request boundary.
+	assert.DeepEqual(t, len(nextReq), conn.Len())
+	response := protocol.AcquireResponse()
+	assert.Nil(t, resp.Read(response, conn.WriterRecorder()))
+	assert.False(t, response.Header.ConnectionClose())
+}
+
+func TestServerStreamBodyDrainHeaderTooLargePreknown(t *testing.T) {
+	body := mock.CreateFixedBody(10000)
+	handler := func(c context.Context, ctx *app.RequestContext) {
+		ctx.WriteString("ok")
+	}
+	// The whole remaining body (10000 bytes minus whatever was prefetched)
+	// can't be drained within 100 bytes, which is known before the response
+	// headers are written.
+	server := newStreamServer(handler, 100)
+	conn := mock.NewConn("POST /foo HTTP/1.1\r\nHost: a\r\nContent-Length: 10000\r\n\r\n" + string(body))
+
+	err := server.Serve(context.TODO(), conn)
+	assert.True(t, errors.Is(err, errs.ErrBodyStreamDrainExceeded))
+	response := protocol.AcquireResponse()
+	assert.Nil(t, resp.Read(response, conn.WriterRecorder()))
+	// The client is told in advance that the connection will be closed.
+	assert.True(t, response.Header.ConnectionClose())
+}
+
+func TestServerStreamBodyDrainChunkedTooLarge(t *testing.T) {
+	handler := func(c context.Context, ctx *app.RequestContext) {
+		buf := make([]byte, 1)
+		ctx.RequestBodyStream().Read(buf) //nolint:errcheck
+	}
+	server := newStreamServer(handler, 4)
+	conn := mock.NewConn("POST /foo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"a\r\n0123456789\r\n5\r\nabcde\r\n0\r\n\r\n")
+
+	err := server.Serve(context.TODO(), conn)
+	assert.True(t, errors.Is(err, errs.ErrBodyStreamDrainExceeded))
+	// Chunked length is not known up front, so the response was already sent
+	// without the pre-emptive Connection: close.
+	response := protocol.AcquireResponse()
+	assert.Nil(t, resp.Read(response, conn.WriterRecorder()))
+	assert.False(t, response.Header.ConnectionClose())
+}

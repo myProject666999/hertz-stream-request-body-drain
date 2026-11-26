@@ -471,6 +471,17 @@ func logError(conn network.Conn, err error) {
 		rip = addr.String()
 	}
 
+	// A streamed request body which can't be drained within the configured
+	// limit is caused by the peer uploading more than the handler consumed,
+	// not by a server fault, and the connection is closed deliberately. Log
+	// it as a warning so it stays visible for capacity/upload diagnostics
+	// without being treated as an engine error. The error message only holds
+	// byte counts (discarded and limit), never body contents.
+	if errors.Is(err, errs.ErrBodyStreamDrainExceeded) {
+		hlog.SystemLogger().Warnf(hlog.EngineErrorFormat, err.Error(), rip)
+		return
+	}
+
 	// Handle Specific error
 	if hsp, ok := conn.(network.HandleSpecificError); ok {
 		if hsp.HandleSpecificError(err, rip) {
@@ -1097,6 +1108,7 @@ func newHttp1OptionFromEngine(engine *Engine) *http1.Option {
 		DisableKeepalive:              engine.options.DisableKeepalive,
 		NoDefaultServerHeader:         engine.options.NoDefaultServerHeader,
 		MaxRequestBodySize:            engine.options.MaxRequestBodySize,
+		MaxRequestBodyDrainSize:       engine.options.MaxRequestBodyDrainSize,
 		MaxHeaderBytes:                engine.options.MaxHeaderBytes,
 		IdleTimeout:                   engine.options.IdleTimeout,
 		ReadTimeout:                   engine.options.ReadTimeout,

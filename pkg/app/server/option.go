@@ -205,6 +205,29 @@ func WithMaxRequestBodySize(bs int) config.Option {
 	}}
 }
 
+// WithMaxRequestBodyDrainSize sets the maximum number of request body bytes
+// the server may discard from the connection when a handler returns before
+// the streamed request body has been fully read (i.e. when the body stream is
+// released). Unit: byte.
+//
+// It only takes effect when WithStreamBody(true) is used. For fixed-length
+// bodies only bytes that are not already in the prefetched buffer count; for
+// chunked bodies only the chunk data bytes count (chunk size lines, CRLFs and
+// the trailer do not).
+//
+// If the limit is exceeded, the server closes the connection instead of
+// reusing it. For fixed-length bodies the server knows the remaining size
+// before draining, so it adds "Connection: close" to the response; for chunked
+// bodies this cannot be known up front and the connection is closed while
+// draining.
+//
+// Default: 0 (no limit), which keeps the previous behaviour.
+func WithMaxRequestBodyDrainSize(size int) config.Option {
+	return config.Option{F: func(o *config.Options) {
+		o.MaxRequestBodyDrainSize = size
+	}}
+}
+
 // WithMaxHeaderBytes sets the limitation of request header size. Unit: byte
 //
 // If the header size exceeds this value, an ErrHeaderTooLarge error will be returned

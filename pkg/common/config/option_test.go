@@ -43,6 +43,8 @@ func TestDefaultOptions(t *testing.T) {
 	assert.DeepEqual(t, defaultNetwork, options.Network)
 	assert.DeepEqual(t, defaultAddr, options.Addr)
 	assert.DeepEqual(t, defaultMaxRequestBodySize, options.MaxRequestBodySize)
+	assert.DeepEqual(t, defaultMaxRequestBodyDrainSize, options.MaxRequestBodyDrainSize)
+	assert.DeepEqual(t, 0, options.MaxRequestBodyDrainSize)
 	assert.False(t, options.GetOnly)
 	assert.False(t, options.DisableKeepalive)
 	assert.False(t, options.NoDefaultServerHeader)

@@ -41,6 +41,7 @@
 package route
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -49,6 +50,7 @@ import (
 	"io/ioutil"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -60,6 +62,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server/registry"
 	"github.com/cloudwego/hertz/pkg/common/config"
 	errs "github.com/cloudwego/hertz/pkg/common/errors"
+	"github.com/cloudwego/hertz/pkg/common/hlog"
 	"github.com/cloudwego/hertz/pkg/common/test/assert"
 	"github.com/cloudwego/hertz/pkg/common/test/mock"
 	"github.com/cloudwego/hertz/pkg/network"
@@ -1169,4 +1172,39 @@ func TestHandleParamsReassignInHandleFunc(t *testing.T) {
 		e.ServeHTTP(context.Background(), ctx)
 		ctx.ResetWithoutConn()
 	}
+}
+
+type testLogWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *testLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *testLogWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestLogErrorBodyStreamDrainExceeded(t *testing.T) {
+	var w testLogWriter
+	oldLogger := hlog.SystemLogger()
+	hlog.SetSystemLogger(hlog.DefaultLogger())
+	hlog.SetOutput(&w)
+	defer func() {
+		hlog.SetSystemLogger(oldLogger)
+	}()
+
+	logError(mock.NewConn(""), fmt.Errorf("wrapped: %w", errs.ErrBodyStreamDrainExceeded))
+	out := w.String()
+	// Logged at warn level (not as an engine error by default), with byte
+	// counts and without any request body contents.
+	assert.True(t, strings.Contains(out, "[Warn]") || strings.Contains(out, "Warn"))
+	assert.False(t, strings.Contains(out, "[Error]"))
+	assert.True(t, strings.Contains(out, errs.ErrBodyStreamDrainExceeded.Error()))
 }

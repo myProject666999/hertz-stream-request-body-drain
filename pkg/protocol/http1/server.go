@@ -73,6 +73,7 @@ type Option struct {
 	NoDefaultServerHeader         bool
 	DisableHeaderNamesNormalizing bool
 	MaxRequestBodySize            int
+	MaxRequestBodyDrainSize       int
 	MaxHeaderBytes                int
 	IdleTimeout                   time.Duration
 	ReadTimeout                   time.Duration
@@ -355,6 +356,19 @@ func (s Server) Serve(c context.Context, conn network.Conn) (err error) {
 		ctx.SetHijackHandler(nil)
 
 		connectionClose = connectionClose || ctx.Response.ConnectionClose()
+		// For a fixed-length streamed body the amount still to be drained is
+		// known before writing the response. If it can't be drained within the
+		// configured limit the connection must not be reused after this
+		// response; tell the client in advance. Chunked bodies can only be
+		// detected while draining, so for those the connection is closed
+		// after the response has already been written.
+		if s.StreamRequestBody && ctx.Request.IsBodyStream() &&
+			s.MaxRequestBodyDrainSize > 0 {
+			if need, known := ext.BodyStreamDrainSize(ctx.RequestBodyStream()); known &&
+				need > s.MaxRequestBodyDrainSize {
+				connectionClose = true
+			}
+		}
 		if connectionClose {
 			ctx.Response.Header.SetCanonical(bytestr.StrConnection, bytestr.StrClose)
 		} else if !isHTTP11 {
@@ -398,9 +412,14 @@ func (s Server) Serve(c context.Context, conn network.Conn) (err error) {
 			}
 		}
 
-		// Release request body stream
+		// Release request body stream. If the remaining body can't be drained
+		// within MaxRequestBodyDrainSize, skipRest returns an error: the read
+		// position is then somewhere inside the request body, so the
+		// connection can't be reused and Serve returns to close it. The body
+		// stream is reset and returned to the pool by ReleaseBodyStream in
+		// either case.
 		if ctx.Request.IsBodyStream() {
-			err = ext.ReleaseBodyStream(ctx.RequestBodyStream())
+			err = ext.ReleaseBodyStream(ctx.RequestBodyStream(), s.MaxRequestBodyDrainSize)
 			if err != nil {
 				return
 			}

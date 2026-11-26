@@ -61,6 +61,7 @@ func TestOptions(t *testing.T) {
 		WithHostPorts(":8888"),
 		WithBasePath("/"),
 		WithMaxRequestBodySize(2),
+		WithMaxRequestBodyDrainSize(3),
 		WithDisablePrintRoute(true),
 		WithSenseClientDisconnection(true),
 		WithNetwork("unix"),
@@ -95,6 +96,7 @@ func TestOptions(t *testing.T) {
 	assert.DeepEqual(t, opt.Addr, ":8888")
 	assert.DeepEqual(t, opt.BasePath, "/")
 	assert.DeepEqual(t, opt.MaxRequestBodySize, 2)
+	assert.DeepEqual(t, opt.MaxRequestBodyDrainSize, 3)
 	assert.DeepEqual(t, opt.DisablePrintRoute, true)
 	assert.DeepEqual(t, opt.SenseClientDisconnection, true)
 	assert.DeepEqual(t, opt.Network, "unix")
@@ -132,6 +134,7 @@ func TestDefaultOptions(t *testing.T) {
 	assert.DeepEqual(t, opt.Addr, ":8888")
 	assert.DeepEqual(t, opt.BasePath, "/")
 	assert.DeepEqual(t, opt.MaxRequestBodySize, 4*1024*1024)
+	assert.DeepEqual(t, opt.MaxRequestBodyDrainSize, 0)
 	assert.DeepEqual(t, opt.GetOnly, false)
 	assert.DeepEqual(t, opt.DisableKeepalive, false)
 	assert.DeepEqual(t, opt.DisablePrintRoute, false)

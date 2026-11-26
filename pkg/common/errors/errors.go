@@ -63,6 +63,10 @@ var (
 	ErrNoMultipartForm    = errors.New("request has no multipart/form-data Content-Type")
 	ErrBadPoolConn        = errors.New("connection is closed by peer while being in the connection pool")
 
+	// ErrBodyStreamDrainExceeded is returned when the server has to discard
+	// more remaining request body than the configured drain limit allows.
+	ErrBodyStreamDrainExceeded = errors.New("request body drain size exceeds the given limit")
+
 	// ErrNoFreeConns is returned by the HTTP client when MaxConnsPerHost (or
 	// HostClient.MaxConns) is set to a positive value and all connections to
 	// the target host are in use.

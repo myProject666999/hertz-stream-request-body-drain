@@ -38,9 +38,13 @@ const (
 	defaultNetwork            = "tcp"
 	defaultBasePath           = "/"
 	defaultMaxRequestBodySize = 4 << 20 // 4MB
-	defaultMaxHeaderBytes     = 1 << 20 // 1MB
-	defaultWaitExitTimeout    = time.Second * 5
-	defaultReadBufferSize     = 4 * 1024
+	// Default is unlimited so that streaming servers relying on "handler
+	// returns early, connection keeps being reused" are not affected on
+	// upgrade.
+	defaultMaxRequestBodyDrainSize = 0
+	defaultMaxHeaderBytes          = 1 << 20 // 1MB
+	defaultWaitExitTimeout         = time.Second * 5
+	defaultReadBufferSize          = 4 * 1024
 )
 
 type Options struct {
@@ -50,6 +54,7 @@ type Options struct {
 	IdleTimeout                  time.Duration
 	RedirectTrailingSlash        bool
 	MaxRequestBodySize           int
+	MaxRequestBodyDrainSize      int
 	MaxHeaderBytes               int
 	MaxKeepBodySize              int
 	GetOnly                      bool
@@ -224,6 +229,11 @@ func NewOptions(opts []Option) *Options {
 		// Define the max request body size. If the body Size exceeds this value,
 		// an error will be returned
 		MaxRequestBodySize: defaultMaxRequestBodySize,
+
+		// Define the max size of request body which may be discarded from the
+		// connection when the handler returns before the streamed body is
+		// fully read. 0 means no limit.
+		MaxRequestBodyDrainSize: defaultMaxRequestBodyDrainSize,
 
 		// Define the max request header size. If the header size exceeds this value,
 		// an error will be returned
